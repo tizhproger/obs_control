@@ -30,11 +30,6 @@ from detector import FrameDetector, Inspection
 from obs_client import OBSClient
 
 ROOT = Path(__file__).resolve().parent
-DATA_ROOT = Path(
-    os.environ.get("BOT_DATA_DIR", ROOT / "data")
-).resolve()
-
-DATA_ROOT.mkdir(parents=True, exist_ok=True)
 
 ALERT_TTL_SECONDS = 60
 ALERT_COOLDOWN_SECONDS = 5 * 60
@@ -61,7 +56,7 @@ NOTIFICATION_LABELS = {
     'cooldown_seconds': 'Антиспам новых push',
     'cleanup_interval_seconds': 'Интервал фоновой очистки',
 }
-LOG = logging.getLogger('obs_guard')
+LOG = logging.getLogger('obs_control')
 
 
 OBS_OFFLINE_RETRY_SECONDS = 30
@@ -211,7 +206,7 @@ def connection_value(field: str, value: str):
     raise ValueError('Неизвестное поле подключения')
 
 
-def binding_issue(monitor: dict, collection: str, scenes: list[str], browsers: list[str]) -> str | None:
+def binding_issue(monitor: dict, collection: str, scenes: list[str], video_sources: list[str]) -> str | None:
 
     if not all(monitor.get(k) for k in ('collection_name', *ASSIGNMENTS.values())):
         return 'Не выбраны все назначения: источник, основная сцена, сцена паузы'
@@ -223,8 +218,8 @@ def binding_issue(monitor: dict, collection: str, scenes: list[str], browsers: l
         return f'Основная сцена удалена или переименована: {monitor["normal_scene"]}'
     if monitor['fallback_scene'] not in scenes:
         return f'Сцена паузы удалена или переименована: {monitor["fallback_scene"]}'
-    if monitor['source_name'] not in browsers:
-        return f'Browser Source удалён, переименован или сменил тип: {monitor["source_name"]}'
+    if monitor['source_name'] not in video_sources:
+        return f'Видеоисточник удалён, переименован или имеет неподдерживаемый тип: {monitor["source_name"]}'
     return None
 
 
@@ -282,7 +277,7 @@ def rule_buttons(rules: dict) -> list[tuple[str, str]]:
 
 def rule_picker_description(key: str) -> str:
     if key == 'interval_seconds':
-        return ('Как часто делать скриншот Browser Source. Чем меньше интервал, '
+        return ('Как часто делать скриншот видеоисточника. Чем меньше интервал, '
                 'тем выше нагрузка на OBS. Смена значения не выключает автоматику.')
     if key == 'freeze_seconds':
         return ('Сколько времени изображение должно оставаться практически неизменным, '
@@ -334,8 +329,8 @@ def format_notifications(cfg: dict, rules: dict) -> str:
 
 def load_settings(admin_id: str | None) -> tuple[dict, str]:
 
-    settings_file = DATA_ROOT / 'settings.json'
-    legacy_file = DATA_ROOT / 'config.json'
+    settings_file = ROOT / 'settings.json'
+    legacy_file = ROOT / 'config.json'
     default_file = ROOT / 'config.example.json'
     if settings_file.exists():
         cfg = json.loads(settings_file.read_text(encoding='utf-8'))
@@ -649,7 +644,7 @@ class Controller:
         self.access_lock = asyncio.Lock()
 
         self.monitor_wakeup = asyncio.Event()
-        self.notifications = StatusNotifier(DATA_ROOT / 'notifications.json')
+        self.notifications = StatusNotifier(ROOT / 'notifications.json')
         self.last_known_scene: str | None = None
         self.notification_cleanup_task: asyncio.Task | None = None
         initial = {
@@ -657,7 +652,7 @@ class Controller:
             'owned_fallback': False,
             'rules': self.monitor['rules'].copy(),
         }
-        self.state_file = DATA_ROOT / 'state.json'
+        self.state_file = ROOT / 'state.json'
         if self.state_file.exists():
             saved = json.loads(self.state_file.read_text(encoding='utf-8'))
             initial['enabled'] = bool(saved.get('enabled', initial['enabled']))
@@ -682,7 +677,7 @@ class Controller:
         save_json(self.state_file, self.state)
 
     def save_settings(self) -> None:
-        save_json(DATA_ROOT / 'settings.json', self.config)
+        save_json(ROOT / 'settings.json', self.config)
 
     def set_notification_interval(self, key: str, value: str) -> int:
 
@@ -1028,8 +1023,8 @@ class Controller:
 
         _, collection = await asyncio.to_thread(self.obs.collections)
         scenes = await asyncio.to_thread(self.obs.scenes)
-        browsers = await asyncio.to_thread(self.obs.browser_sources)
-        return binding_issue(self.monitor, collection, scenes, browsers)
+        sources = await asyncio.to_thread(self.obs.video_sources)
+        return binding_issue(self.monitor, collection, scenes, sources)
 
     async def assign(self, field: str, value: str, expected_collection_hash: str) -> None:
         async with self.action_lock:
@@ -1037,7 +1032,7 @@ class Controller:
             if name_id(collection) != expected_collection_hash:
                 raise ValueError('Коллекция сцен изменилась. Откройте выбор заново.')
             if field == 'source':
-                options = await asyncio.to_thread(self.obs.browser_sources)
+                options = await asyncio.to_thread(self.obs.video_sources)
             else:
                 options = await asyncio.to_thread(self.obs.scenes)
             if value not in options:
@@ -1248,41 +1243,35 @@ class Controller:
             await asyncio.to_thread(self.obs.set_item_visible, scene, item_id, new_state)
             return item['sourceName'], new_state
 
-    async def reload_browser_source(self, source: str, collection_hash: str) -> None:
-
+    async def reload_video_source(self, source: str, collection_hash: str) -> str:
         async with self.action_lock:
             _, collection = await asyncio.to_thread(self.obs.collections)
             if name_id(collection) != collection_hash:
                 raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
-            sources = await asyncio.to_thread(self.obs.browser_sources)
+            sources = await asyncio.to_thread(self.obs.video_sources)
             if source not in sources:
-                raise ValueError('Browser Source больше не существует. Обновите список.')
-
-            await asyncio.to_thread(self.obs.request, 'press_input_properties_button',
-                                    source, 'refreshnocache')
+                raise ValueError('Видеоисточник больше не существует. Обновите список.')
+            kind = await asyncio.to_thread(self.obs.restart_video_source, source)
             if (self.monitor.get('collection_name') == collection
                     and self.monitor.get('source_name') == source):
-
                 self.reset_counters()
+            return kind
 
-    async def reload_all_browser_sources(self, collection_hash: str) -> int:
-
+    async def reload_all_video_sources(self, collection_hash: str) -> int:
         async with self.action_lock:
             _, collection = await asyncio.to_thread(self.obs.collections)
             if name_id(collection) != collection_hash:
                 raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
-            sources = await asyncio.to_thread(self.obs.browser_sources)
+            sources = await asyncio.to_thread(self.obs.video_sources)
             if not sources:
-                raise ValueError('В текущей коллекции OBS нет Browser Source.')
+                raise ValueError('В текущей коллекции OBS нет поддерживаемых видеоисточников.')
             refreshed_monitored = False
             try:
                 for source in sources:
-                    await asyncio.to_thread(self.obs.request, 'press_input_properties_button',
-                                            source, 'refreshnocache')
+                    await asyncio.to_thread(self.obs.restart_video_source, source)
                     refreshed_monitored |= (self.monitor.get('collection_name') == collection
                                             and self.monitor.get('source_name') == source)
             finally:
-
                 if refreshed_monitored:
                     self.reset_counters()
             return len(sources)
@@ -1524,13 +1513,13 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
         m = ctrl.monitor
         await reply(event,
                     f"Назначения мониторинга\nКоллекция: {m.get('collection_name') or 'не выбрана'}\n"
-                    f"Browser Source: {m.get('source_name') or 'не выбран'}\n"
+                    f"Видеоисточник: {m.get('source_name') or 'не выбран'}\n"
                     f"Основная сцена: {m.get('normal_scene') or 'не выбрана'}\n"
                     f"Сцена паузы: {m.get('fallback_scene') or 'не выбрана'}\n\n"
                     'Списки запрашиваются непосредственно у OBS. '
                     'При выборе первого элемента из другой коллекции старые назначения сбрасываются. '
                     'Любое переназначение отключает автоматику.',
-                    keyboard([('📹 Выбрать Browser Source', 'pick:source'),
+                    keyboard([('📹 Выбрать видеоисточник', 'pick:source'),
                               ('🟢 Выбрать основную сцену', 'pick:normal'),
                               ('⏸ Выбрать сцену паузы', 'pick:fallback'),
                               ('🔎 Проверить назначения', 'test:bindings'),
@@ -1540,7 +1529,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
             raise PermissionError('Недостаточно прав')
         await reply(event,
                     f"Автоматика: {'ВКЛ' if ctrl.state['enabled'] else 'ВЫКЛ'}\n"
-                    'Перед включением проверяются актуальные сцены и Browser Source. '
+                    'Перед включением проверяются актуальные сцены и видеоисточник. '
                     'Ручное переключение сцены выключает автоматику.',
                     keyboard([('✅ Включить', 'auto:1'), ('⛔ Выключить', 'auto:0'),
                               ('◀️ Меню', 'go:main')]))
@@ -1560,7 +1549,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
         buttons = [(('🟢 ' if i['sceneItemEnabled'] else '⚫ ') + i['sourceName'],
                     f"item:{name_id(scene)}:{i['sceneItemId']}") for i in items]
         await reply(event, f'Элементы сцены «{scene}» (переключить видимость):',
-                    keyboard(buttons + [('♻️ Перезагрузить Browser Source', 'go:source_refresh'),
+                    keyboard(buttons + [('♻️ Перезагрузить видеоисточники', 'go:source_refresh'),
                                         ('🔄 Обновить', 'go:sources'), ('◀️ Меню', 'go:main')]))
     elif page == 'source_refresh':
         await show_source_refresh_picker(ctrl, event, role)
@@ -1808,17 +1797,18 @@ async def show_stream_confirmation(ctrl: Controller, event: TelegramEvent,
 
 async def show_source_refresh_picker(ctrl: Controller, event: TelegramEvent,
                                      role: str, page: int = 0) -> None:
-
     if ROLES[role] < 2:
         raise PermissionError('Недостаточно прав')
     _, collection = await asyncio.to_thread(ctrl.obs.collections)
-    sources = await asyncio.to_thread(ctrl.obs.browser_sources)
-    count = len(sources)
+    sources = await asyncio.to_thread(ctrl.obs.video_inputs)
+    names = list(sources)
+    count = len(names)
     pages = max(1, (count + SOURCE_RELOAD_PAGE_SIZE - 1) // SOURCE_RELOAD_PAGE_SIZE)
     page = min(max(0, page), pages - 1)
     collection_hash = name_id(collection)
-    buttons = [(f'♻️ {source}', f'reload:one:{collection_hash}:{name_id(source)}')
-               for source in sources[page * SOURCE_RELOAD_PAGE_SIZE:(page + 1) * SOURCE_RELOAD_PAGE_SIZE]]
+    buttons = [(f'♻️ {"🌐" if sources[source] == "browser_source" else "🎞"} {source}',
+                f'reload:one:{collection_hash}:{name_id(source)}')
+               for source in names[page * SOURCE_RELOAD_PAGE_SIZE:(page + 1) * SOURCE_RELOAD_PAGE_SIZE]]
     if page > 0:
         buttons.append(('◀️ Предыдущая страница', f'reload:page:{page - 1}'))
     if page + 1 < pages:
@@ -1829,13 +1819,13 @@ async def show_source_refresh_picker(ctrl: Controller, event: TelegramEvent,
                     ('🧩 Источники сцены', 'go:sources'),
                     ('◀️ Меню', 'go:main')])
     await reply(event,
-                f'♻️ Перезагрузка Browser Source\n'
-                f'Коллекция OBS: «{collection}»\n'
-                f'Источников: {count} · страница {page + 1}/{pages}\n\n'
-                'Выберите источник для принудительного обновления веб-страницы.\n'
-                'Видимость источника, сцена и автоматика не изменяются. '
-                'Во время перезагрузки изображение может ненадолго пропасть.'
-                if count else f'В коллекции «{collection}» нет Browser Source.',
+                (f'♻️ Перезагрузка видеоисточников\n'
+                 f'Коллекция OBS: «{collection}»\n'
+                 f'Источников: {count} · страница {page + 1}/{pages}\n\n'
+                 '🌐 Browser Source — обновление страницы без кеша.\n'
+                 '🎞 GStreamer Source — перезапуск медиапотока.\n'
+                 'Видимость, сцена и автоматика не изменяются; кадр может ненадолго пропасть.')
+                if count else f'В коллекции «{collection}» нет подходящих видеоисточников.',
                 keyboard(buttons, cols=1))
 
 
@@ -1885,15 +1875,17 @@ async def show_picker(ctrl: Controller, event: TelegramEvent, role: str, field: 
     if role != 'admin' or field not in ASSIGNMENTS:
         raise PermissionError('Только администратор')
     _, collection = await asyncio.to_thread(ctrl.obs.collections)
-    options = await asyncio.to_thread(ctrl.obs.browser_sources if field == 'source' else ctrl.obs.scenes)
+    video_inputs = await asyncio.to_thread(ctrl.obs.video_inputs) if field == 'source' else {}
+    options = list(video_inputs) if field == 'source' else await asyncio.to_thread(ctrl.obs.scenes)
     selected = ctrl.monitor[ASSIGNMENTS[field]] if ctrl.monitor.get('collection_name') == collection else ''
-    items = [(('✅ ' if name == selected else '') + name,
-              f'choose:{field}:{name_id(collection)}:{name_id(name)}') for name in options]
+    items = [(('✅ ' if name == selected else '')
+              + (('🌐 ' if video_inputs[name] == 'browser_source' else '🎞 ') if field == 'source' else '')
+              + name, f'choose:{field}:{name_id(collection)}:{name_id(name)}') for name in options]
     if not items:
         await reply(event, 'В OBS нет подходящих объектов в текущей коллекции «' + collection + '».',
                     keyboard([('🔄 Обновить', 'pick:' + field), ('◀️ Назад', 'go:setup')]))
         return
-    label = {'source': 'Browser Source', 'normal': 'основную сцену', 'fallback': 'сцену паузы'}[field]
+    label = {'source': 'видеоисточник (🌐 Browser Source / 🎞 GStreamer Source)', 'normal': 'основную сцену', 'fallback': 'сцену паузы'}[field]
     await reply(event, f'Коллекция OBS: «{collection}»\nВыберите {label}:',
                 keyboard(items + [('🔄 Обновить', 'pick:' + field),
                                   ('◀️ Назад', 'go:setup')], cols=1))
@@ -1962,7 +1954,7 @@ async def commands(message: Message, command: CommandObject,
                 png = await asyncio.to_thread(ctrl.obs.screenshot, ctrl.monitor['source_name'],
                                               ctrl.monitor['screenshot_width'], ctrl.monitor['screenshot_height'])
                 await message.answer_photo(BufferedInputFile(png, filename='obs_source.png'),
-                                           caption='Снимок Browser Source')
+                                           caption='Снимок видеоисточника')
         elif cmd == 'auto':
             if ROLES[role] < 2:
                 raise PermissionError('Недостаточно прав')
@@ -2006,9 +1998,9 @@ async def commands(message: Message, command: CommandObject,
             issue = await ctrl.validate_bindings()
             if issue:
                 raise ValueError(issue)
-            await ctrl.reload_browser_source(ctrl.monitor['source_name'],
+            await ctrl.reload_video_source(ctrl.monitor['source_name'],
                                              name_id(ctrl.monitor['collection_name']))
-            await reply(message, 'Запрошено обновление Browser Source.')
+            await reply(message, 'Запрошена перезагрузка видеоисточника.')
         elif cmd == 'grant':
             if role != 'admin':
                 raise PermissionError('Только администратор')
@@ -2228,12 +2220,12 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                 _, collection = await asyncio.to_thread(ctrl.obs.collections)
                 if name_id(collection) != collection_hash:
                     raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
-                sources = await asyncio.to_thread(ctrl.obs.browser_sources)
+                sources = await asyncio.to_thread(ctrl.obs.video_sources)
                 source = next((s for s in sources if name_id(s) == source_hash), None)
                 if source is None:
                     raise ValueError('Источник удалён или переименован. Обновите список.')
-                await ctrl.reload_browser_source(source, collection_hash)
-                await reply(query, f'✅ Browser Source «{source}» перезагружен.',
+                kind = await ctrl.reload_video_source(source, collection_hash)
+                await reply(query, f'✅ {kind} «{source}» перезагружен.',
                             keyboard([('♻️ Перезагрузить другой', 'go:source_refresh'),
                                       ('🧩 Источники', 'go:sources'),
                                       ('◀️ Меню', 'go:main')], cols=1))
@@ -2242,17 +2234,18 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                 _, collection = await asyncio.to_thread(ctrl.obs.collections)
                 if name_id(collection) != collection_hash:
                     raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
-                sources = await asyncio.to_thread(ctrl.obs.browser_sources)
+                sources = await asyncio.to_thread(ctrl.obs.video_sources)
                 if not sources:
-                    raise ValueError('В этой коллекции нет Browser Source.')
-                await reply(query, f'⚠️ Перезагрузить все Browser Source ({len(sources)}) '
+                    raise ValueError('В этой коллекции нет подходящих видеоисточников.')
+                await reply(query, f'⚠️ Перезагрузить все видеоисточники ({len(sources)}) '
                             f'в коллекции «{collection}»?\n'
-                            'Во время обновления изображение может ненадолго пропасть.',
+                            'Browser Source обновит страницу, GStreamer Source перезапустит поток. '
+                            'Изображение может ненадолго пропасть.',
                             keyboard([('✅ Да, перезагрузить все', f'reload:all:{collection_hash}'),
                                       ('❌ Отмена', 'go:source_refresh')], cols=1))
             elif action == 'all' and len(parts) == 2:
-                count = await ctrl.reload_all_browser_sources(parts[1])
-                await reply(query, f'✅ Перезагружено Browser Source: {count}.',
+                count = await ctrl.reload_all_video_sources(parts[1])
+                await reply(query, f'✅ Перезагружено видеоисточников: {count}.',
                             keyboard([('♻️ К списку источников', 'go:source_refresh'),
                                       ('🧩 Источники', 'go:sources'),
                                       ('◀️ Меню', 'go:main')], cols=1))
@@ -2375,7 +2368,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             _, collection = await asyncio.to_thread(ctrl.obs.collections)
             if name_id(collection) != collection_hash:
                 raise ValueError('Коллекция изменилась. Откройте /setup снова.')
-            names = await asyncio.to_thread(ctrl.obs.browser_sources if field == 'source' else ctrl.obs.scenes)
+            names = await asyncio.to_thread(ctrl.obs.video_sources if field == 'source' else ctrl.obs.scenes)
             selection = next((s for s in names if name_id(s) == choice_hash), None)
             if selection is None:
                 raise ValueError('Список изменился. Обновите меню.')
@@ -2479,7 +2472,7 @@ async def on_shutdown(controller: Controller) -> None:
 async def run() -> None:
     logging.basicConfig(level=logging.INFO, format='%(asctime)s %(levelname)s %(name)s: %(message)s')
     configure_obs_logging()
-    load_dotenv(DATA_ROOT / '.env')
+    load_dotenv(ROOT / '.env')
     token = os.getenv('TELEGRAM_BOT_TOKEN', '')
     if not token or 'replace_this' in token:
         raise SystemExit('Укажите TELEGRAM_BOT_TOKEN в .env')
