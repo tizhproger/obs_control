@@ -201,11 +201,34 @@ class OBSClient:
     def scenes(self) -> list[str]:
         return [s['sceneName'] for s in self.request('get_scene_list').scenes]
 
-    def browser_sources(self) -> list[str]:
+    def video_inputs(self) -> dict[str, str]:
+        kinds = {'browser_source', 'gstreamer-source', 'gstreamer_source'}
         inputs = self.request('get_input_list').inputs
-        return sorted({s['inputName'] for s in inputs
-                       if s.get('inputKind') == 'browser_source'
-                       or s.get('unversionedInputKind') == 'browser_source'})
+        return dict(sorted((item['inputName'], kind)
+                           for item in inputs
+                           if isinstance(item, dict) and isinstance(item.get('inputName'), str)
+                           for kind in (item.get('unversionedInputKind'), item.get('inputKind'))
+                           if kind in kinds))
+
+    def video_sources(self) -> list[str]:
+        return list(self.video_inputs())
+
+    def browser_sources(self) -> list[str]:
+        return [name for name, kind in self.video_inputs().items()
+                if kind == 'browser_source']
+
+    def restart_video_source(self, name: str) -> str:
+        kind = self.video_inputs().get(name)
+        if kind == 'browser_source':
+            self.request('press_input_properties_button', name, 'refreshnocache')
+            return 'Browser Source'
+        if kind in ('gstreamer-source', 'gstreamer_source'):
+            self.raw('TriggerMediaInputAction', {
+                'inputName': name,
+                'mediaAction': 'OBS_WEBSOCKET_MEDIA_INPUT_ACTION_RESTART',
+            })
+            return 'GStreamer Source'
+        raise ValueError('Видеоисточник удалён или имеет неподдерживаемый тип.')
 
     def current_scene(self) -> str:
         return self.request('get_current_program_scene').current_program_scene_name
