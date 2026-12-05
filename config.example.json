@@ -4,30 +4,41 @@
     "port": 4455,
     "password": ""
   },
+  "telegram": {
+    "users": {},
+    "access_scopes": {},
+    "access_requests": {},
+    "access_request_last_at": {},
+    "user_info": {}
+  },
   "monitor": {
     "collection_name": "",
     "source_name": "",
     "normal_scene": "",
     "fallback_scene": "",
-    "screenshot_width": 320,
-    "screenshot_height": 180,
-    "crop": [0.05, 0.05, 0.95, 0.95],
+    "audio_source_name": "",
+    "screenshot_width": 640,
+    "screenshot_height": 360,
+    "crop": [0, 0, 1, 1],
     "auto_enabled_on_first_run": false,
     "rules": {
-      "interval_seconds": 3,
-      "bad_checks": 4,
-      "good_checks": 3,
       "black": true,
-      "black_pixel_threshold": 25,
-      "black_fraction": 0.98,
-      "uniform": false,
-      "uniform_stddev": 2,
-      "freeze": false,
-      "freeze_seconds": 25,
+      "uniform": true,
+      "freeze": true,
+      "audio_override": false,
+      "audio_threshold_db": -45.0,
+      "audio_hold_seconds": 8.0,
+      "interval_seconds": 2.0,
+      "bad_checks": 3,
+      "good_checks": 2,
+      "black_pixel_threshold": 10,
+      "black_fraction": 0.9,
+      "uniform_stddev": 4.0,
+      "freeze_seconds": 10.0,
       "frame_diff_threshold": 1.0
     }
   },
-  "telegram": {
-    "users": {}
+  "stream": {
+    "selected_profile": ""
   }
 }
