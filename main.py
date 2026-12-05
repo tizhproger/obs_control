@@ -103,6 +103,7 @@ ROLES = {'viewer': 1, 'operator': 2, 'admin': 3}
 ACCESS_REQUEST_COOLDOWN_SECONDS = 10 * 60
 ACCESS_MAX_PENDING = 100
 ACCESS_PAGE_SIZE = 8
+SCOPE_PAGE_SIZE = 6
 SOURCE_RELOAD_PAGE_SIZE = 8
 ACCESS_ROLE_LABELS = {'viewer': '👁 Наблюдатель', 'operator': '🎛 Оператор', 'admin': '👑 Администратор'}
 
@@ -114,6 +115,13 @@ def valid_user_id(value: str) -> str:
     if not 1 <= number <= 2**63 - 1:
         raise ValueError('Некорректный Telegram ID')
     return str(number)
+
+
+def compact_names(names: list[str], maximum: int = 8) -> str:
+    text = ', '.join(str(name) for name in names[:maximum])
+    if len(names) > maximum:
+        text += f' и ещё {len(names) - maximum}'
+    return text[:700]
 
 
 def access_display(uid: str, meta: dict | None) -> str:
@@ -359,6 +367,7 @@ def load_settings(admin_id: str | None) -> tuple[dict, str]:
     telegram_cfg.setdefault('access_requests', {})
     telegram_cfg.setdefault('access_request_last_at', {})
     telegram_cfg.setdefault('user_info', {})
+    telegram_cfg.setdefault('access_scopes', {})
     if not admin_id:
         admins = [uid for uid, role in users.items() if role == 'admin']
         if not admins:
@@ -367,6 +376,7 @@ def load_settings(admin_id: str | None) -> tuple[dict, str]:
     if not admin_id.isdecimal() or int(admin_id) < 1:
         raise SystemExit('ADMIN_TELEGRAM_ID должен быть положительным числом')
     users[admin_id] = 'admin'
+    telegram_cfg['access_scopes'].pop(admin_id, None)
     cfg['monitor'].setdefault('collection_name', '')
     validate_config(cfg)
     save_json(settings_file, cfg)
@@ -388,9 +398,18 @@ def validate_config(cfg: dict) -> None:
         raise ValueError('Неверные логические параметры детектора')
     if not all(k.isdecimal() and v in ROLES for k, v in cfg['telegram']['users'].items()):
         raise ValueError('Неверные Telegram ID/роли')
-    for field in ('access_requests', 'access_request_last_at', 'user_info'):
+    for field in ('access_requests', 'access_request_last_at', 'user_info', 'access_scopes'):
         if not isinstance(cfg['telegram'].get(field), dict):
             raise ValueError(f'Некорректные данные доступа: {field}')
+    for uid, scope in cfg['telegram']['access_scopes'].items():
+        if not isinstance(uid, str) or not uid.isdecimal() or not isinstance(scope, dict):
+            raise ValueError('Некорректные ограничения доступа')
+        for field in ('profiles', 'collections'):
+            items = scope.get(field)
+            if not isinstance(items, list) or not all(isinstance(item, str) and item for item in items):
+                raise ValueError('Некорректный список разрешённых объектов OBS')
+            if len(items) != len(set(items)):
+                raise ValueError('Повторяющиеся разрешения OBS')
     stream = cfg.get('stream')
     if not isinstance(stream, dict) or not isinstance(stream.get('selected_profile'), str):
         raise ValueError('Неверная настройка профиля трансляции')
@@ -432,8 +451,7 @@ class StatusNotifier:
 
     @staticmethod
     def admins(ctrl: Controller) -> list[str]:
-        return [uid for uid, role in ctrl.config['telegram']['users'].items()
-                if role == 'admin']
+        return [ctrl.bootstrap_admin]
 
     def board_text(self, ctrl: Controller) -> str:
         if ctrl.last_validation_error:
@@ -629,6 +647,7 @@ class Controller:
         telegram_cfg.setdefault('access_requests', {})
         telegram_cfg.setdefault('access_request_last_at', {})
         telegram_cfg.setdefault('user_info', {})
+        telegram_cfg.setdefault('access_scopes', {})
         self.monitor = cfg['monitor']
         self.monitor.setdefault('audio_source_name', '')
         self.stream_settings = cfg.setdefault('stream', {'selected_profile': ''})
@@ -672,6 +691,38 @@ class Controller:
         self.last_validation_error: str | None = None
         self.seen_valid_binding = False
         self.monitor_task: asyncio.Task | None = None
+
+    def is_owner(self, uid: str) -> bool:
+        return str(uid) == self.bootstrap_admin
+
+    def require_owner(self, uid: str) -> None:
+        if not self.is_owner(uid):
+            raise PermissionError('Только главный администратор может изменять общие настройки и доступ')
+
+    def scope_for(self, uid: str) -> dict | None:
+        if self.is_owner(uid):
+            return None
+        return self.config['telegram']['access_scopes'].get(str(uid))
+
+    def allowed(self, uid: str, kind: str, name: str) -> bool:
+        if str(uid) not in self.config['telegram']['users']:
+            return False
+        scope = self.scope_for(uid)
+        if scope is None:
+            return True
+        key = {'profile': 'profiles', 'collection': 'collections'}[kind]
+        return name in scope.get(key, [])
+
+    def allowed_names(self, uid: str, kind: str, names: list[str]) -> list[str]:
+        return [name for name in names if self.allowed(uid, kind, name)]
+
+    async def require_current_scope(self, uid: str) -> tuple[str, str]:
+        _, profile = await asyncio.to_thread(self.obs.profiles)
+        _, collection = await asyncio.to_thread(self.obs.collections)
+        if not self.allowed(uid, 'profile', profile) or not self.allowed(uid, 'collection', collection):
+            raise PermissionError('Текущий профиль или коллекция OBS вам не разрешены. '
+                                  'Выберите доступные в меню «Профили» или «Коллекции».')
+        return profile, collection
 
     def save(self) -> None:
         save_json(self.state_file, self.state)
@@ -864,12 +915,11 @@ class Controller:
                 self.access_requests.pop(uid, None)
                 last_at.pop(uid, None)
                 raise
-            admins = [admin for admin, role in self.config['telegram']['users'].items()
-                      if role == 'admin']
+            admins = [self.bootstrap_admin]
         label = access_display(uid, request)
         text = (f'👤 Заявка на доступ к OBS Control\n'
                 f'Пользователь: {label}\nTelegram ID: {uid}\n\n'
-                'Выберите роль или отклоните заявку:')
+                'Выберите роль, затем разрешённые профили и коллекции, либо отклоните заявку:')
         buttons = access_request_buttons(uid)
 
         for admin_uid in admins:
@@ -899,10 +949,24 @@ class Controller:
 
     async def grant_access(self, bot: Bot, uid: str, new_role: str,
                            *, actor_uid: str | None = None,
-                           require_request: bool = False) -> tuple[str | None, dict]:
+                           require_request: bool = False,
+                           scopes: dict | None = None) -> tuple[str | None, dict]:
         uid = valid_user_id(uid)
         if new_role not in ROLES:
             raise ValueError('Неизвестная роль')
+        if actor_uid is not None:
+            self.require_owner(actor_uid)
+        if uid == self.bootstrap_admin:
+            scopes = None
+        if scopes is not None:
+            if not isinstance(scopes, dict) or any(
+                not isinstance(scopes.get(field), list)
+                or not scopes[field]
+                or any(not isinstance(value, str) or not value for value in scopes[field])
+                for field in ('profiles', 'collections')
+            ):
+                raise ValueError('Выберите минимум один профиль и одну коллекцию OBS')
+            scopes = {field: list(dict.fromkeys(scopes[field])) for field in ('profiles', 'collections')}
         if uid == self.bootstrap_admin and new_role != 'admin':
             raise PermissionError('Первого администратора нельзя понизить')
         if uid == actor_uid and new_role != 'admin':
@@ -912,9 +976,15 @@ class Controller:
                 raise ValueError('Заявка уже обработана или отозвана')
             users = self.config['telegram']['users']
             previous = users.get(uid)
+            if previous is None and scopes is None:
+                raise ValueError('Для нового пользователя сначала выберите разрешённые профили и коллекции в /users')
+            access_scopes = self.config['telegram']['access_scopes']
+            old_scope = access_scopes.get(uid)
             request = self.access_requests.get(uid)
             old_info = self.config['telegram']['user_info'].get(uid)
             users[uid] = new_role
+            if scopes is not None and uid != self.bootstrap_admin:
+                access_scopes[uid] = scopes
             if request is not None:
                 self.config['telegram']['user_info'][uid] = {
                     'name': request['name'], 'username': request['username']}
@@ -926,6 +996,11 @@ class Controller:
                     users.pop(uid, None)
                 else:
                     users[uid] = previous
+                if scopes is not None:
+                    if old_scope is None:
+                        access_scopes.pop(uid, None)
+                    else:
+                        access_scopes[uid] = old_scope
                 if request is not None:
                     self.access_requests[uid] = request
                     if old_info is None:
@@ -940,8 +1015,12 @@ class Controller:
         elif new_role == 'admin' and previous != 'admin':
             await self.refresh_status(bot)
         try:
+            scope_text = self.config['telegram']['access_scopes'].get(uid)
+            details = (f'\nПрофили: {compact_names(scope_text["profiles"])}'
+                       f'\nКоллекции: {compact_names(scope_text["collections"])}') if scope_text else ''
             await bot.send_message(chat_id=int(uid),
-                                   text=f'✅ Доступ к OBS Control: {ACCESS_ROLE_LABELS[new_role]}. Откройте /menu.')
+                                   text=f'✅ Доступ к OBS Control: {ACCESS_ROLE_LABELS[new_role]}.'
+                                        f'{details}\nОткройте /menu.')
         except TelegramAPIError:
 
             pass
@@ -969,6 +1048,8 @@ class Controller:
 
     async def revoke_access(self, bot: Bot, uid: str, *, actor_uid: str | None = None) -> str:
         uid = valid_user_id(uid)
+        if actor_uid is not None:
+            self.require_owner(actor_uid)
         if uid == self.bootstrap_admin:
             raise PermissionError('Первого администратора нельзя удалить')
         if uid == actor_uid:
@@ -979,12 +1060,15 @@ class Controller:
             if previous is None:
                 raise ValueError('Пользователь уже удалён')
             previous_info = self.config['telegram']['user_info'].pop(uid, None)
+            previous_scope = self.config['telegram']['access_scopes'].pop(uid, None)
             try:
                 self.save_settings()
             except Exception:
                 users[uid] = previous
                 if previous_info is not None:
                     self.config['telegram']['user_info'][uid] = previous_info
+                if previous_scope is not None:
+                    self.config['telegram']['access_scopes'][uid] = previous_scope
                 raise
         if previous == 'admin':
             await self.notifications.remove_admin(bot, uid)
@@ -1100,17 +1184,32 @@ class Controller:
             f'Ошибка мониторинга: {self.last_error or "нет"}'
         )
 
-    async def manual_scene(self, name: str) -> None:
+    async def scoped_status(self, uid: str) -> str:
+        profile, collection = await self.require_current_scope(uid)
+        scene = await asyncio.to_thread(self.obs.current_scene)
+        stream = await asyncio.to_thread(self.obs.stream_status)
+        await self.require_current_scope(uid)
+        stream_text = ('переподключение' if stream['reconnecting'] else
+                       'В ЭФИРЕ' if stream['active'] else 'остановлена')
+        return (f'OBS: подключено\nПрофиль: {profile}\nКоллекция: {collection}\n'
+                f'Сцена: {scene}\nТрансляция: {stream_text}')
+
+    async def manual_scene(self, name: str, actor_uid: str) -> None:
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             names = await asyncio.to_thread(self.obs.scenes)
             if name not in names:
                 raise ValueError('Сцена больше не существует')
+            await self.require_current_scope(actor_uid)
             self.set_auto(False)
             await asyncio.to_thread(self.obs.request, 'set_current_program_scene', name)
             self.last_known_scene = name
 
-    async def manual_profile_or_collection(self, kind: str, name: str) -> None:
+    async def manual_profile_or_collection(self, kind: str, name: str,
+                                           actor_uid: str) -> None:
         async with self.action_lock:
+            if not self.allowed(actor_uid, kind, name):
+                raise PermissionError('Этот профиль или коллекция OBS вам не разрешены')
             if kind == 'profile':
                 names, current = await asyncio.to_thread(self.obs.profiles)
                 if name != current:
@@ -1121,7 +1220,13 @@ class Controller:
                         raise ValueError('Нельзя переключить профиль во время записи.')
                 method = 'set_current_profile'
             else:
-                names, _ = await asyncio.to_thread(self.obs.collections)
+                names, current = await asyncio.to_thread(self.obs.collections)
+                if name != current:
+                    stream_status = await asyncio.to_thread(self.obs.stream_status)
+                    if stream_status['active'] or stream_status['reconnecting']:
+                        raise ValueError('Нельзя переключить коллекцию во время трансляции.')
+                    if await asyncio.to_thread(self.obs.record_status):
+                        raise ValueError('Нельзя переключить коллекцию во время записи.')
                 method = 'set_current_scene_collection'
             if name not in names:
                 raise ValueError('Объект больше не существует')
@@ -1144,9 +1249,10 @@ class Controller:
             self._remember_stream(current, status)
             return names, current, status
 
-    async def select_stream_profile(self, profile_hash: str) -> str:
+    async def select_stream_profile(self, profile_hash: str, actor_uid: str) -> str:
 
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             names, current = await asyncio.to_thread(self.obs.profiles)
             status = await asyncio.to_thread(self.obs.stream_status)
             self._remember_stream(current, status)
@@ -1155,6 +1261,8 @@ class Controller:
             chosen = next((name for name in names if name_id(name) == profile_hash), None)
             if chosen is None:
                 raise ValueError('Профиль изменился или удалён. Обновите список.')
+            if not self.allowed(actor_uid, 'profile', chosen):
+                raise PermissionError('Этот профиль OBS вам не разрешён')
             previous = self.stream_settings['selected_profile']
             self.stream_settings['selected_profile'] = chosen
             try:
@@ -1164,13 +1272,15 @@ class Controller:
                 raise
             return chosen
 
-    async def start_stream(self, expected_profile_hash: str) -> tuple[str, bool]:
-
+    async def start_stream(self, expected_profile_hash: str, actor_uid: str) -> tuple[str, bool]:
 
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             target = self.stream_settings.get('selected_profile', '')
             if not target or name_id(target) != expected_profile_hash:
                 raise ValueError('Выбранный профиль изменился. Начните запуск заново.')
+            if not self.allowed(actor_uid, 'profile', target):
+                raise PermissionError('Выбранный профиль OBS вам не разрешён')
             names, current = await asyncio.to_thread(self.obs.profiles)
             if target not in names:
                 raise ValueError('Профиль удалён из OBS. Выберите другой.')
@@ -1211,9 +1321,10 @@ class Controller:
             self._remember_stream(target, status)
             return target, bool(status['active'] or status['reconnecting'])
 
-    async def stop_stream(self, expected_profile_hash: str) -> tuple[str, bool]:
+    async def stop_stream(self, expected_profile_hash: str, actor_uid: str) -> tuple[str, bool]:
 
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             _, current = await asyncio.to_thread(self.obs.profiles)
             if name_id(current) != expected_profile_hash:
                 raise ValueError('Профиль OBS сменился. Подтвердите остановку заново.')
@@ -1231,8 +1342,9 @@ class Controller:
             self._remember_stream(current, status)
             return current, not (status['active'] or status['reconnecting'])
 
-    async def toggle_source(self, scene: str, item_id: int) -> tuple[str, bool]:
+    async def toggle_source(self, scene: str, item_id: int, actor_uid: str) -> tuple[str, bool]:
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             if await asyncio.to_thread(self.obs.current_scene) != scene:
                 raise ValueError('Сцена изменилась: откройте /sources заново')
             items = await asyncio.to_thread(self.obs.scene_items, scene)
@@ -1240,11 +1352,13 @@ class Controller:
             if item is None:
                 raise ValueError('Элемент сцены больше не существует')
             new_state = not bool(item['sceneItemEnabled'])
+            await self.require_current_scope(actor_uid)
             await asyncio.to_thread(self.obs.set_item_visible, scene, item_id, new_state)
             return item['sourceName'], new_state
 
-    async def reload_video_source(self, source: str, collection_hash: str) -> str:
+    async def reload_video_source(self, source: str, collection_hash: str, actor_uid: str) -> str:
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             _, collection = await asyncio.to_thread(self.obs.collections)
             if name_id(collection) != collection_hash:
                 raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
@@ -1257,8 +1371,9 @@ class Controller:
                 self.reset_counters()
             return kind
 
-    async def reload_all_video_sources(self, collection_hash: str) -> int:
+    async def reload_all_video_sources(self, collection_hash: str, actor_uid: str) -> int:
         async with self.action_lock:
+            await self.require_current_scope(actor_uid)
             _, collection = await asyncio.to_thread(self.obs.collections)
             if name_id(collection) != collection_hash:
                 raise ValueError('Коллекция OBS изменилась. Откройте список источников заново.')
@@ -1473,29 +1588,36 @@ async def delete_input_prompt(bot: Bot, chat_id: int, message_id: int | None) ->
         pass
 
 
-def menu(role: str) -> InlineKeyboardMarkup:
+def menu(role: str, owner: bool = False) -> InlineKeyboardMarkup:
     buttons = [('📊 Статус', 'go:status')]
     if ROLES[role] >= 2:
         buttons.extend([('🎬 Сцены', 'go:scenes'), ('🧩 Источники', 'go:sources'),
-                        ('🤖 Автоматика', 'go:auto'), ('📷 Проверить кадр', 'go:check')])
+                        ('📷 Проверить кадр', 'go:check'),
+                        ('👤 Профили', 'go:profiles'), ('📁 Коллекции', 'go:collections')])
     if role == 'admin':
-        buttons.extend([('🔌 Подключение OBS', 'go:obs'), ('🎯 Назначения', 'go:setup'),
-                        ('⚙️ Правила', 'go:rules'), ('👤 Профили', 'go:profiles'),
-                        ('📁 Коллекции', 'go:collections'), ('👥 Доступ', 'go:users'),
-                        ('🔔 Уведомления', 'go:notifications'),
-                        ('📡 Трансляция', 'go:stream')])
+        buttons.append(('📡 Трансляция', 'go:stream'))
+    if owner:
+        buttons.extend([('🤖 Автоматика', 'go:auto'),
+                        ('🔌 Подключение OBS', 'go:obs'), ('🎯 Назначения', 'go:setup'),
+                        ('⚙️ Правила', 'go:rules'), ('👥 Доступ', 'go:users'),
+                        ('🔔 Уведомления', 'go:notifications')])
     return keyboard(buttons)
 
 
 async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str) -> None:
     rules = ctrl.state['rules']
+    uid = str(event.from_user.id)
     if page == 'main':
-        await reply(event, f'OBS Control. Ваша роль: {role}', menu(role))
+        scope = ctrl.scope_for(uid)
+        detail = ('\n🔒 Разрешены только выбранные профили и коллекции OBS.'
+                  if scope is not None else '')
+        await reply(event, f'OBS Control. Ваша роль: {role}{detail}',
+                    menu(role, ctrl.is_owner(uid)))
     elif page == 'status':
-        await reply(event, await ctrl.status(), keyboard([('◀️ Меню', 'go:main')]))
+        result = await ctrl.status() if ctrl.is_owner(uid) else await ctrl.scoped_status(uid)
+        await reply(event, result, keyboard([('◀️ Меню', 'go:main')]))
     elif page == 'obs':
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        ctrl.require_owner(uid)
         obs_cfg = ctrl.config['obs']
         await reply(event,
                     f"Подключение OBS\nАдрес: {obs_cfg['host']}\nПорт: {obs_cfg['port']}\n"
@@ -1508,8 +1630,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
                               ('🔍 Проверить связь', 'test:obs'),
                               ('◀️ Меню', 'go:main')]))
     elif page == 'setup':
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        ctrl.require_owner(uid)
         m = ctrl.monitor
         await reply(event,
                     f"Назначения мониторинга\nКоллекция: {m.get('collection_name') or 'не выбрана'}\n"
@@ -1525,8 +1646,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
                               ('🔎 Проверить назначения', 'test:bindings'),
                               ('◀️ Меню', 'go:main')], cols=1))
     elif page == 'auto':
-        if ROLES[role] < 2:
-            raise PermissionError('Недостаточно прав')
+        ctrl.require_owner(uid)
         await reply(event,
                     f"Автоматика: {'ВКЛ' if ctrl.state['enabled'] else 'ВЫКЛ'}\n"
                     'Перед включением проверяются актуальные сцены и видеоисточник. '
@@ -1536,6 +1656,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
     elif page == 'scenes':
         if ROLES[role] < 2:
             raise PermissionError('Недостаточно прав')
+        await ctrl.require_current_scope(uid)
         scene = await asyncio.to_thread(ctrl.obs.current_scene)
         names = await asyncio.to_thread(ctrl.obs.scenes)
         buttons = [(('✅ ' if s == scene else '') + s, 'scene:' + name_id(s)) for s in names]
@@ -1544,6 +1665,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
     elif page == 'sources':
         if ROLES[role] < 2:
             raise PermissionError('Недостаточно прав')
+        await ctrl.require_current_scope(uid)
         scene = await asyncio.to_thread(ctrl.obs.current_scene)
         items = await asyncio.to_thread(ctrl.obs.scene_items, scene)
         buttons = [(('🟢 ' if i['sceneItemEnabled'] else '⚫ ') + i['sourceName'],
@@ -1554,20 +1676,27 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
     elif page == 'source_refresh':
         await show_source_refresh_picker(ctrl, event, role)
     elif page in ('profiles', 'collections'):
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        if ROLES[role] < 2:
+            raise PermissionError('Недостаточно прав')
         names, current = await asyncio.to_thread(
             ctrl.obs.profiles if page == 'profiles' else ctrl.obs.collections)
+        kind = 'profile' if page == 'profiles' else 'collection'
+        names = ctrl.allowed_names(uid, kind, names)
         key = 'profile:' if page == 'profiles' else 'collection:'
         buttons = [(('✅ ' if s == current else '') + s, key + name_id(s)) for s in names]
-        await reply(event, 'Выбор отключит автоматику:',
+        await reply(event, 'Доступные вам профили/коллекции. Выбор отключит автоматику:'
+                    if names else 'Нет разрешённых объектов. Попросите главного администратора выдать доступ.',
                     keyboard(buttons + [('🔄 Обновить', 'go:' + page), ('◀️ Меню', 'go:main')]))
     elif page == 'stream':
         if role != 'admin':
             raise PermissionError('Только администратор')
+        await ctrl.require_current_scope(uid)
         profiles, current, info = await ctrl.stream_overview()
+        profiles = ctrl.allowed_names(uid, 'profile', profiles)
         await ctrl.refresh_status(event.bot)
         selected = ctrl.stream_settings.get('selected_profile') or 'не выбран'
+        if not ctrl.allowed(uid, 'profile', selected):
+            selected = 'не доступен — выберите свой профиль'
         if info['reconnecting']:
             state_label = '🟡 Переподключение к платформе'
         elif info['active']:
@@ -1594,8 +1723,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
         buttons.extend([('🔄 Обновить', 'go:stream'), ('◀️ Меню', 'go:main')])
         await reply(event, text, keyboard(buttons, cols=1))
     elif page == 'rules':
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        ctrl.require_owner(uid)
         buttons = [(('✅ ' if rules[key] else '⬜ ') + name, 'rule:' + key)
                    for key, name in [('black', 'Чёрный кадр'),
                                      ('uniform', 'Однотонный кадр'),
@@ -1607,8 +1735,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
         await reply(event, format_rules(rules),
                     keyboard(buttons + [('◀️ Меню', 'go:main')], cols=1))
     elif page == 'notifications':
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        ctrl.require_owner(uid)
         await reply(event, format_notifications(ctrl.notification_settings, rules),
                     keyboard([('⏳ Время удаления', 'notify:pick:ttl_seconds'),
                               ('🔕 Антиспам', 'notify:pick:cooldown_seconds'),
@@ -1616,15 +1743,15 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
                               ('⚙️ Проверки камеры', 'go:rules'),
                               ('◀️ Меню', 'go:main')], cols=1))
     elif page == 'users':
-        if role != 'admin':
-            raise PermissionError('Только администратор')
+        ctrl.require_owner(uid)
         user_count = len(ctrl.config['telegram']['users'])
         requests_count = len(ctrl.access_requests)
         await reply(event,
                     f'👥 Управление доступом\nПользователей: {user_count}\n'
                     f'Ожидают решения: {requests_count}\n\n'
                     'Новые пользователи могут самостоятельно отправлять заявки через /start. '
-                    'Также можно добавить человека по Telegram ID.\n\n'
+                    'Также можно добавить человека по Telegram ID. '
+                    'При одобрении выбираются роль, профили и коллекции OBS.\n\n'
                     'Первого администратора из .env удалить или понизить нельзя.',
                     keyboard([('➕ Добавить по Telegram ID', 'access:add'),
                               (f'📥 Заявки ({requests_count})', 'access:requests:0'),
@@ -1633,6 +1760,7 @@ async def show_page(ctrl: Controller, event: TelegramEvent, role: str, page: str
     elif page == 'check':
         if ROLES[role] < 2:
             raise PermissionError('Недостаточно прав')
+        await ctrl.require_current_scope(uid)
         issue = await ctrl.validate_bindings()
         if issue:
             raise ValueError(issue)
@@ -1703,7 +1831,7 @@ async def show_access_request(ctrl: Controller, event: TelegramEvent, uid: str) 
     created = datetime.fromtimestamp(float(request.get('created_at', 0))).astimezone().strftime('%d.%m.%Y %H:%M')
     await reply(event,
                 f'📨 Заявка на доступ\nПользователь: {access_display(uid, request)}\n'
-                f'ID: {uid}\nОтправлена: {created}\n\nВыберите роль:',
+                f'ID: {uid}\nОтправлена: {created}\n\nВыберите роль, затем профили и коллекции:',
                 keyboard([('👁 Viewer', f'access:approve:{uid}:viewer'),
                           ('🎛 Operator', f'access:approve:{uid}:operator'),
                           ('👑 Admin', f'access:approve:{uid}:admin'),
@@ -1717,13 +1845,22 @@ async def show_access_user(ctrl: Controller, event: TelegramEvent, uid: str) -> 
         raise ValueError('Пользователь уже удалён')
     display = access_display(uid, ctrl.get_user_info(uid))
     buttons = [('🔁 Изменить роль', f'access:edit:{uid}')]
+    scope = ctrl.scope_for(uid)
     if uid != ctrl.bootstrap_admin:
+        buttons.append(('🎯 Изменить профили и коллекции', f'scope:edit:{uid}'))
         buttons.append(('⛔ Отозвать доступ', f'access:revoke:{uid}'))
     buttons.append(('◀️ К списку', 'access:list:0'))
+    if uid == ctrl.bootstrap_admin:
+        scope_text = '\n🔓 Полный доступ (главный администратор)'
+    elif scope is None:
+        scope_text = ('\n🔓 Все профили и коллекции (доступ из предыдущей версии).'
+                      '\nНажмите «Изменить», чтобы ограничить его.')
+    else:
+        scope_text = (f'\n👤 Профили: {compact_names(scope["profiles"]) or "не выбраны"}'
+                      f'\n📁 Коллекции: {compact_names(scope["collections"]) or "не выбраны"}')
     await reply(event,
                 f'👤 Пользователь: {display}\nTelegram ID: {uid}\n'
-                f'Роль: {ACCESS_ROLE_LABELS[role]}'
-                + ('\n🔒 Первоначальный администратор' if uid == ctrl.bootstrap_admin else ''),
+                f'Роль: {ACCESS_ROLE_LABELS[role]}{scope_text}',
                 keyboard(buttons, cols=1))
 
 
@@ -1737,7 +1874,7 @@ def access_role_picker_content(ctrl: Controller, uid: str, *, manual_add: bool =
     text = (f'👤 Telegram ID: {uid}\n'
             + (f'Текущая роль: {ACCESS_ROLE_LABELS[old_role]}\n'
                if old_role else 'Новый пользователь\n')
-            + 'Выберите роль:')
+            + 'Выберите роль. Далее укажете разрешённые профили и коллекции:')
     return text, keyboard(buttons, cols=1)
 
 
@@ -1747,10 +1884,214 @@ async def show_access_role_picker(ctrl: Controller, event: TelegramEvent, uid: s
     await reply(event, text, markup)
 
 
+async def start_scope_wizard(ctrl: Controller, event: TelegramEvent, state: FSMContext,
+                             uid: str, selected_role: str, *, is_request: bool = False,
+                             manual_add: bool = False) -> None:
+    ctrl.require_owner(str(event.from_user.id))
+    uid = valid_user_id(uid)
+    if selected_role not in ROLES:
+        raise ValueError('Неизвестная роль')
+    if is_request and uid not in ctrl.access_requests:
+        raise ValueError('Заявка уже обработана')
+    profiles, _ = await asyncio.to_thread(ctrl.obs.profiles)
+    collections, _ = await asyncio.to_thread(ctrl.obs.collections)
+    scope = ctrl.scope_for(uid)
+    if uid in ctrl.config['telegram']['users'] and scope is None:
+        selected_profiles = list(profiles)
+        selected_collections = list(collections)
+    elif scope is not None:
+        selected_profiles = [name for name in profiles if name in scope.get('profiles', [])]
+        selected_collections = [name for name in collections if name in scope.get('collections', [])]
+    else:
+        selected_profiles = []
+        selected_collections = []
+    await state.update_data(scope_wizard={
+        'uid': uid,
+        'role': selected_role,
+        'is_request': bool(is_request),
+        'manual_add': bool(manual_add),
+        'profiles': selected_profiles,
+        'collections': selected_collections,
+        'step': 'p',
+        'pages': {'p': 0, 'c': 0},
+    })
+    await show_scope_wizard(ctrl, event, state)
+
+
+async def show_scope_wizard(ctrl: Controller, event: TelegramEvent, state: FSMContext) -> None:
+    ctrl.require_owner(str(event.from_user.id))
+    data = await state.get_data()
+    wizard = data.get('scope_wizard')
+    if not isinstance(wizard, dict):
+        raise ValueError('Выбор разрешений завершён. Откройте /users заново.')
+    uid = wizard['uid']
+    if wizard['step'] == 'review':
+        profiles = wizard['profiles']
+        collections = wizard['collections']
+        role = wizard['role']
+        if not profiles or not collections:
+            raise ValueError('Нужно выбрать минимум один профиль и одну коллекцию')
+        extra = ('\n\n⚠️ Роль Admin позволяет управлять трансляцией и разрешёнными '
+                 'ресурсами. Общие настройки и выдача прав останутся только у главного администратора.'
+                 if role == 'admin' else '')
+        await reply(event,
+                    f'✅ Подтвердите доступ для {uid}\n'
+                    f'Роль: {ACCESS_ROLE_LABELS[role]}\n\n'
+                    f'👤 Профили ({len(profiles)}): {compact_names(profiles)}\n'
+                    f'📁 Коллекции ({len(collections)}): {compact_names(collections)}'
+                    f'{extra}',
+                    keyboard([('✅ Сохранить доступ', f'scope:commit:{uid}'),
+                              ('◀️ Коллекции', f'scope:back:{uid}'),
+                              ('❌ Отмена', f'scope:cancel:{uid}')], cols=1))
+        return
+    kind = wizard['step']
+    field = 'profiles' if kind == 'p' else 'collections'
+    if kind == 'p':
+        names, _ = await asyncio.to_thread(ctrl.obs.profiles)
+        title = 'Шаг 1/2 · Разрешённые профили OBS'
+    else:
+        names, _ = await asyncio.to_thread(ctrl.obs.collections)
+        title = 'Шаг 2/2 · Разрешённые коллекции OBS'
+    pages = max(1, (len(names) + SCOPE_PAGE_SIZE - 1) // SCOPE_PAGE_SIZE)
+    page = min(max(0, int(wizard['pages'].get(kind, 0))), pages - 1)
+    selected = set(wizard[field])
+    buttons = [(('✅ ' if name in selected else '⬜ ') + name,
+                f'scope:t:{kind}:{uid}:{name_id(name)}')
+               for name in names[page * SCOPE_PAGE_SIZE:(page + 1) * SCOPE_PAGE_SIZE]]
+    if page > 0:
+        buttons.append(('◀️ Ранее', f'scope:nav:{kind}:{uid}:{page - 1}'))
+    if page + 1 < pages:
+        buttons.append(('Далее ▶️', f'scope:nav:{kind}:{uid}:{page + 1}'))
+    if names:
+        buttons.extend([('☑️ Выбрать все', f'scope:all:{kind}:{uid}'),
+                        ('⬜ Снять всё', f'scope:none:{kind}:{uid}')])
+    if kind == 'p':
+        buttons.append(('📁 Далее: коллекции', f'scope:next:{uid}'))
+    else:
+        buttons.extend([('◀️ К профилям', f'scope:previous:{uid}'),
+                        ('✅ Проверить выбор', f'scope:review:{uid}')])
+    buttons.append(('❌ Отмена', f'scope:cancel:{uid}'))
+    await reply(event,
+                f'🎯 Доступ пользователя {uid}\n{title}\n'
+                f'Выбрано: {len(selected)}\n\n'
+                'Выберите один или несколько вариантов. Новые профили и коллекции, '
+                'созданные в OBS позднее, не будут разрешены автоматически.',
+                keyboard(buttons, cols=1))
+
+
+async def handle_scope_callback(ctrl: Controller, query: CallbackQuery,
+                                state: FSMContext, arg: str) -> None:
+    ctrl.require_owner(str(query.from_user.id))
+    parts = arg.split(':')
+    action = parts[0]
+    if action == 'edit' and len(parts) == 2:
+        uid = valid_user_id(parts[1])
+        if ctrl.is_owner(uid):
+            raise PermissionError('У главного администратора всегда полный доступ')
+        role = ctrl.config['telegram']['users'].get(uid)
+        if role is None:
+            raise ValueError('Пользователь не найден')
+        await start_scope_wizard(ctrl, query, state, uid, role)
+        return
+    data = await state.get_data()
+    wizard = data.get('scope_wizard')
+    if not isinstance(wizard, dict):
+        raise ValueError('Этот выбор устарел. Откройте /users заново.')
+    uid = wizard['uid']
+    if len(parts) < 2 or parts[-1] != uid and action in (
+        'next', 'previous', 'review', 'back', 'commit', 'cancel'
+    ):
+        raise ValueError('Эта кнопка относится к другому пользователю')
+    if action in ('t', 'all', 'none', 'nav'):
+        if len(parts) < 3 or parts[1] not in ('p', 'c') or parts[2] != uid:
+            raise ValueError('Устаревшая кнопка разрешений')
+        kind = parts[1]
+        if wizard['step'] != kind:
+            raise ValueError('Эта кнопка относится к предыдущему шагу')
+        field = 'profiles' if kind == 'p' else 'collections'
+        names, _ = await asyncio.to_thread(ctrl.obs.profiles if kind == 'p' else ctrl.obs.collections)
+        if action == 't' and len(parts) == 4:
+            name = next((name for name in names if name_id(name) == parts[3]), None)
+            if name is None:
+                raise ValueError('Объект OBS удалён. Обновите список.')
+            selected = wizard[field]
+            if name in selected:
+                selected.remove(name)
+            else:
+                selected.append(name)
+        elif action == 'all' and len(parts) == 3:
+            wizard[field] = list(names)
+        elif action == 'none' and len(parts) == 3:
+            wizard[field] = []
+        elif action == 'nav' and len(parts) == 4 and parts[3].isdecimal():
+            wizard['pages'][kind] = min(int(parts[3]), 10000)
+        else:
+            raise ValueError('Некорректная кнопка настройки доступа')
+    elif action == 'next' and len(parts) == 2:
+        if wizard['step'] != 'p' or not wizard['profiles']:
+            raise ValueError('Выберите минимум один профиль OBS')
+        wizard['step'] = 'c'
+    elif action == 'previous' and len(parts) == 2:
+        wizard['step'] = 'p'
+    elif action == 'review' and len(parts) == 2:
+        if not wizard['profiles'] or not wizard['collections']:
+            raise ValueError('Выберите минимум один профиль и одну коллекцию OBS')
+        wizard['step'] = 'review'
+    elif action == 'back' and len(parts) == 2:
+        wizard['step'] = 'c'
+    elif action == 'cancel' and len(parts) == 2:
+        manual = bool(wizard.get('manual_add'))
+        await state.clear()
+        if manual and isinstance(query.message, Message):
+            try:
+                await query.message.delete()
+                return
+            except TelegramAPIError:
+                pass
+        if wizard.get('is_request'):
+            await show_access_requests(ctrl, query)
+        elif uid in ctrl.config['telegram']['users']:
+            await show_access_user(ctrl, query, uid)
+        else:
+            await show_page(ctrl, query, 'admin', 'users')
+        return
+    elif action == 'commit' and len(parts) == 2:
+        profiles, _ = await asyncio.to_thread(ctrl.obs.profiles)
+        collections, _ = await asyncio.to_thread(ctrl.obs.collections)
+        permitted_profiles = wizard['profiles']
+        permitted_collections = wizard['collections']
+        if (wizard['step'] != 'review' or not permitted_profiles or not permitted_collections
+                or any(name not in profiles for name in permitted_profiles)
+                or any(name not in collections for name in permitted_collections)):
+            raise ValueError('Список OBS изменился или не завершён выбор. Выберите объекты заново.')
+        previous, notices = await ctrl.grant_access(
+            query.bot, uid, wizard['role'], actor_uid=str(query.from_user.id),
+            require_request=wizard['is_request'],
+            scopes={'profiles': permitted_profiles, 'collections': permitted_collections})
+        await state.clear()
+        if (wizard['is_request'] and query.message is not None
+                and notices.get(str(query.from_user.id)) == query.message.message_id):
+            return
+        await reply(query,
+                    f'✅ Доступ {uid} сохранён.\nРоль: {ACCESS_ROLE_LABELS[wizard["role"]]}\n'
+                    f'Профили: {compact_names(permitted_profiles)}\n'
+                    f'Коллекции: {compact_names(permitted_collections)}',
+                    keyboard([('👤 Карточка пользователя', f'access:view:{uid}'),
+                              ('👥 Доступ', 'go:users')], cols=1))
+        return
+    else:
+        raise ValueError('Неизвестная кнопка выбора разрешений')
+    await state.update_data(scope_wizard=wizard)
+    await show_scope_wizard(ctrl, query, state)
+
+
 async def show_stream_picker(ctrl: Controller, event: TelegramEvent, role: str) -> None:
     if role != 'admin':
         raise PermissionError('Только администратор')
+    uid = str(event.from_user.id)
+    await ctrl.require_current_scope(uid)
     names, current, info = await ctrl.stream_overview()
+    names = ctrl.allowed_names(uid, 'profile', names)
     if info['active'] or info['reconnecting']:
         raise ValueError('Остановите трансляцию перед выбором профиля.')
     selected = ctrl.stream_settings.get('selected_profile', '')
@@ -1767,7 +2108,10 @@ async def show_stream_confirmation(ctrl: Controller, event: TelegramEvent,
                                    role: str, action: str) -> None:
     if role != 'admin':
         raise PermissionError('Только администратор')
+    uid = str(event.from_user.id)
+    await ctrl.require_current_scope(uid)
     profiles, current, status = await ctrl.stream_overview()
+    profiles = ctrl.allowed_names(uid, 'profile', profiles)
     active = status['active'] or status['reconnecting']
     if action == 'start':
         target = ctrl.stream_settings.get('selected_profile', '')
@@ -1799,6 +2143,7 @@ async def show_source_refresh_picker(ctrl: Controller, event: TelegramEvent,
                                      role: str, page: int = 0) -> None:
     if ROLES[role] < 2:
         raise PermissionError('Недостаточно прав')
+    await ctrl.require_current_scope(str(event.from_user.id))
     _, collection = await asyncio.to_thread(ctrl.obs.collections)
     sources = await asyncio.to_thread(ctrl.obs.video_inputs)
     names = list(sources)
@@ -1830,8 +2175,7 @@ async def show_source_refresh_picker(ctrl: Controller, event: TelegramEvent,
 
 
 async def show_audio_picker(ctrl: Controller, event: TelegramEvent, role: str) -> None:
-    if role != 'admin':
-        raise PermissionError('Только администратор')
+    ctrl.require_owner(str(event.from_user.id))
     names = await asyncio.to_thread(ctrl.obs.all_input_names)
     selected = ctrl.monitor.get('audio_source_name', '')
     buttons = [(('✅ ' if name == selected else '') + name,
@@ -1846,8 +2190,9 @@ async def show_audio_picker(ctrl: Controller, event: TelegramEvent, role: str) -
 
 
 async def show_rule_picker(ctrl: Controller, event: TelegramEvent, role: str, key: str) -> None:
-    if role != 'admin' or key not in RULE_PRESETS:
-        raise PermissionError('Только администратор')
+    ctrl.require_owner(str(event.from_user.id))
+    if key not in RULE_PRESETS:
+        raise ValueError('Неизвестный параметр проверки')
     current = ctrl.state['rules'][key]
     options = [(('✅ ' if value == current else '') + rule_value_label(key, value),
                 f'checkrule:set:{key}:{value}') for value in RULE_PRESETS[key]]
@@ -1860,8 +2205,9 @@ async def show_rule_picker(ctrl: Controller, event: TelegramEvent, role: str, ke
 
 
 async def show_notification_picker(ctrl: Controller, event: TelegramEvent, role: str, key: str) -> None:
-    if role != 'admin' or key not in NOTIFICATION_LIMITS:
-        raise PermissionError('Только администратор')
+    ctrl.require_owner(str(event.from_user.id))
+    if key not in NOTIFICATION_LIMITS:
+        raise ValueError('Неизвестный параметр уведомлений')
     current = ctrl.notification_settings[key]
     options = [(('✅ ' if v == current else '') + f'{v} сек', f'notify:set:{key}:{v}')
                for v in NOTIFICATION_PRESETS[key]]
@@ -1872,8 +2218,9 @@ async def show_notification_picker(ctrl: Controller, event: TelegramEvent, role:
 
 
 async def show_picker(ctrl: Controller, event: TelegramEvent, role: str, field: str) -> None:
-    if role != 'admin' or field not in ASSIGNMENTS:
-        raise PermissionError('Только администратор')
+    ctrl.require_owner(str(event.from_user.id))
+    if field not in ASSIGNMENTS:
+        raise ValueError('Неизвестное назначение')
     _, collection = await asyncio.to_thread(ctrl.obs.collections)
     video_inputs = await asyncio.to_thread(ctrl.obs.video_inputs) if field == 'source' else {}
     options = list(video_inputs) if field == 'source' else await asyncio.to_thread(ctrl.obs.scenes)
@@ -1920,7 +2267,7 @@ async def commands(message: Message, command: CommandObject,
 
         existing = await state.get_data()
         if (existing.get('pending_access_user') or existing.get('access_add_uid')
-                or existing.get('pending_obs_field')):
+                or existing.get('pending_obs_field') or existing.get('scope_wizard')):
             await delete_input_prompt(message.bot, message.chat.id, existing.get('wizard_message_id'))
             await state.clear()
     if cmd in ('start', 'help', 'menu'):
@@ -1932,7 +2279,8 @@ async def commands(message: Message, command: CommandObject,
     if cmd == 'cancel':
         current = await state.get_data()
         await state.clear()
-        if current.get('pending_access_user') or current.get('access_add_uid') or current.get('pending_obs_field'):
+        if (current.get('pending_access_user') or current.get('access_add_uid')
+                or current.get('pending_obs_field') or current.get('scope_wizard')):
             await delete_input_prompt(message.bot, message.chat.id, current.get('wizard_message_id'))
             await delete_input_message(message)
         else:
@@ -1948,6 +2296,7 @@ async def commands(message: Message, command: CommandObject,
             if cmd == 'check':
                 await show_page(ctrl, message, role, 'check')
             else:
+                await ctrl.require_current_scope(str(message.from_user.id))
                 issue = await ctrl.validate_bindings()
                 if issue:
                     raise ValueError(issue)
@@ -1956,8 +2305,7 @@ async def commands(message: Message, command: CommandObject,
                 await message.answer_photo(BufferedInputFile(png, filename='obs_source.png'),
                                            caption='Снимок видеоисточника')
         elif cmd == 'auto':
-            if ROLES[role] < 2:
-                raise PermissionError('Недостаточно прав')
+            ctrl.require_owner(str(message.from_user.id))
             if not args:
                 await show_page(ctrl, message, role, 'auto')
             elif args == ['on']:
@@ -1972,8 +2320,7 @@ async def commands(message: Message, command: CommandObject,
             else:
                 await reply(message, 'Формат: /auto on или /auto off')
         elif cmd == 'setnotify':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(message.from_user.id))
             if len(args) != 2 or args[0] not in NOTIFICATION_LIMITS:
                 await reply(message, 'Формат: /setnotify ttl_seconds 90\n'
                             + format_notifications(ctrl.notification_settings, ctrl.state['rules']),
@@ -1983,8 +2330,7 @@ async def commands(message: Message, command: CommandObject,
             await reply(message, f'✅ {NOTIFICATION_LABELS[args[0]]}: {parsed} сек. Сохранено.',
                         keyboard([('🔔 Уведомления', 'go:notifications')]))
         elif cmd == 'setrule':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(message.from_user.id))
             if len(args) != 2 or args[0] not in RULE_LIMITS:
                 await reply(message, 'Формат: /setrule bad_checks 5\n' + format_rules(ctrl.state['rules']))
                 return
@@ -1995,15 +2341,16 @@ async def commands(message: Message, command: CommandObject,
         elif cmd == 'refresh':
             if ROLES[role] < 2:
                 raise PermissionError('Недостаточно прав')
+            await ctrl.require_current_scope(str(message.from_user.id))
             issue = await ctrl.validate_bindings()
             if issue:
                 raise ValueError(issue)
             await ctrl.reload_video_source(ctrl.monitor['source_name'],
-                                             name_id(ctrl.monitor['collection_name']))
+                                             name_id(ctrl.monitor['collection_name']),
+                                             str(message.from_user.id))
             await reply(message, 'Запрошена перезагрузка видеоисточника.')
         elif cmd == 'grant':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(message.from_user.id))
             if len(args) != 2 or args[1] not in ROLES:
                 raise ValueError('Формат: /grant 123456789 operator (viewer / operator / admin)')
             uid = valid_user_id(args[0])
@@ -2011,8 +2358,7 @@ async def commands(message: Message, command: CommandObject,
             await reply(message, f'✅ Права для {uid}: {args[1]}',
                         keyboard([('👥 Доступ', 'go:users')]))
         elif cmd == 'revoke':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(message.from_user.id))
             if len(args) != 1:
                 raise ValueError('Формат: /revoke 123456789')
             uid = valid_user_id(args[0])
@@ -2030,7 +2376,7 @@ async def input_text(message: Message, controller: Controller, state: FSMContext
     ctrl = controller
     role = ctrl.role(message)
     data = await state.get_data()
-    if role == 'admin' and data.get('pending_access_user'):
+    if ctrl.is_owner(str(message.from_user.id)) and data.get('pending_access_user'):
 
         await delete_input_message(message)
         try:
@@ -2044,15 +2390,21 @@ async def input_text(message: Message, controller: Controller, state: FSMContext
         text, markup = access_role_picker_content(ctrl, uid, manual_add=True)
         await edit_input_prompt(message, state, text, markup)
         return
-    if role == 'admin' and data.get('access_add_uid'):
+    if ctrl.is_owner(str(message.from_user.id)) and data.get('access_add_uid'):
 
         await delete_input_message(message)
-        uid = data['access_add_uid']
-        text, markup = access_role_picker_content(ctrl, uid, manual_add=True)
-        await edit_input_prompt(message, state, text, markup)
+        if data.get('scope_wizard'):
+            await edit_input_prompt(message, state,
+                                    'Продолжите выбор разрешённых профилей и коллекций кнопками.',
+                                    keyboard([('❌ Отмена',
+                                               f'scope:cancel:{data["scope_wizard"]["uid"]}')]))
+        else:
+            uid = data['access_add_uid']
+            text, markup = access_role_picker_content(ctrl, uid, manual_add=True)
+            await edit_input_prompt(message, state, text, markup)
         return
     field = data.get('pending_obs_field')
-    if role != 'admin' or field not in ('host', 'port', 'password'):
+    if not ctrl.is_owner(str(message.from_user.id)) or field not in ('host', 'port', 'password'):
         if role:
             await reply(message, 'Используйте /menu для управления OBS.')
         return
@@ -2111,7 +2463,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             and access_parts[0] in ('role', 'do_role', 'picknew')
             and previous_state.get('access_add_uid') == access_parts[1]
         )
-        if not manual_access_step:
+        if not manual_access_step and kind != 'scope':
             await state.clear()
         if kind == 'go':
             await show_page(ctrl, query, role, arg)
@@ -2120,8 +2472,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
 
                 await show_page(ctrl, query, role, 'main')
                 return
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             parts = arg.split(':')
             action = parts[0]
             if action == 'add' and len(parts) == 1:
@@ -2179,38 +2530,16 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                 is_request = action in ('approve', 'do_approve')
                 if is_request and uid not in ctrl.access_requests:
                     raise ValueError('Заявка уже обработана или отозвана')
-                if selected_role == 'admin' and action in ('role', 'approve'):
-                    cancel = (f'access:req:{uid}' if is_request else
-                              f'access:picknew:{uid}' if manual_access_step else f'access:edit:{uid}')
-                    confirm = f'access:do_approve:{uid}:admin' if is_request else f'access:do_role:{uid}:admin'
-                    await reply(query, f'⚠️ Вы уверены, что хотите выдать права администратора пользователю {uid}?\n'
-                                'Администратор получит полный доступ к настройкам OBS и пользователям.',
-                                keyboard([('✅ Да, выдать Admin', confirm),
-                                          ('❌ Отмена', cancel)], cols=1))
-                else:
-                    previous_role, notices = await ctrl.grant_access(query.bot, uid, selected_role,
-                                                                      actor_uid=str(query.from_user.id),
-                                                                      require_request=is_request)
-                    if is_request:
-
-                        if not (str(query.from_user.id) in notices
-                                and query.message is not None
-                                and notices[str(query.from_user.id)] == query.message.message_id):
-                            await show_access_requests(ctrl, query)
-                    elif manual_access_step:
-                        result_text = (f'✅ Пользователь {uid} добавлен.' if previous_role is None else
-                                       f'✅ Права пользователя {uid} обновлены.')
-                        await reply(query, result_text + f'\nРоль: {ACCESS_ROLE_LABELS[selected_role]}',
-                                    keyboard([('👤 Подробнее', f'access:view:{uid}'),
-                                              ('👥 Доступ', 'go:users')], cols=1))
-                        await state.clear()
-                    else:
-                        await show_access_user(ctrl, query, uid)
+                await start_scope_wizard(ctrl, query, state, uid, selected_role,
+                                         is_request=is_request, manual_add=manual_access_step)
             else:
                 raise ValueError('Неизвестная кнопка управления доступом')
+        elif kind == 'scope':
+            await handle_scope_callback(ctrl, query, state, arg)
         elif kind == 'reload':
             if ROLES[role] < 2:
                 raise PermissionError('Недостаточно прав')
+            await ctrl.require_current_scope(str(query.from_user.id))
             parts = arg.split(':')
             action = parts[0]
             if action == 'page' and len(parts) == 2 and parts[1].isascii() and parts[1].isdecimal():
@@ -2224,7 +2553,8 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                 source = next((s for s in sources if name_id(s) == source_hash), None)
                 if source is None:
                     raise ValueError('Источник удалён или переименован. Обновите список.')
-                kind = await ctrl.reload_video_source(source, collection_hash)
+                kind = await ctrl.reload_video_source(source, collection_hash,
+                                                       str(query.from_user.id))
                 await reply(query, f'✅ {kind} «{source}» перезагружен.',
                             keyboard([('♻️ Перезагрузить другой', 'go:source_refresh'),
                                       ('🧩 Источники', 'go:sources'),
@@ -2244,7 +2574,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                             keyboard([('✅ Да, перезагрузить все', f'reload:all:{collection_hash}'),
                                       ('❌ Отмена', 'go:source_refresh')], cols=1))
             elif action == 'all' and len(parts) == 2:
-                count = await ctrl.reload_all_video_sources(parts[1])
+                count = await ctrl.reload_all_video_sources(parts[1], str(query.from_user.id))
                 await reply(query, f'✅ Перезагружено видеоисточников: {count}.',
                             keyboard([('♻️ К списку источников', 'go:source_refresh'),
                                       ('🧩 Источники', 'go:sources'),
@@ -2254,10 +2584,12 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
         elif kind == 'stream':
             if role != 'admin':
                 raise PermissionError('Только администратор')
+            await ctrl.require_current_scope(str(query.from_user.id))
             if arg == 'pick':
                 await show_stream_picker(ctrl, query, role)
             elif arg.startswith('select:'):
-                selected = await ctrl.select_stream_profile(arg.split(':', 1)[1])
+                selected = await ctrl.select_stream_profile(arg.split(':', 1)[1],
+                                                            str(query.from_user.id))
                 await ctrl.refresh_status(query.bot)
                 await show_page(ctrl, query, role, 'stream')
             elif arg == 'confirm_start':
@@ -2265,7 +2597,8 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             elif arg == 'confirm_stop':
                 await show_stream_confirmation(ctrl, query, role, 'stop')
             elif arg.startswith('do_start:'):
-                target, live = await ctrl.start_stream(arg.split(':', 1)[1])
+                target, live = await ctrl.start_stream(arg.split(':', 1)[1],
+                                                       str(query.from_user.id))
                 message = (f'📡 Запуск эфира на профиле «{target}» '
                            + ('подтверждён OBS.' if live else
                               'запрошен, но OBS пока не подтвердил активность.'))
@@ -2273,7 +2606,8 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
                 await reply(query, message, keyboard([('📡 Трансляция', 'go:stream'),
                                                      ('◀️ Меню', 'go:main')]))
             elif arg.startswith('do_stop:'):
-                profile, stopped = await ctrl.stop_stream(arg.split(':', 1)[1])
+                profile, stopped = await ctrl.stop_stream(arg.split(':', 1)[1],
+                                                          str(query.from_user.id))
                 message = (f'⏹ Остановка эфира на профиле «{profile}» '
                            + ('подтверждена OBS.' if stopped else
                               'запрошена, но OBS пока не подтвердил завершение.'))
@@ -2283,8 +2617,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             else:
                 raise ValueError('Неизвестное действие с трансляцией')
         elif kind == 'audio':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             if arg == 'pick':
                 await show_audio_picker(ctrl, query, role)
             elif arg == 'test':
@@ -2305,8 +2638,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             else:
                 raise ValueError('Неизвестная кнопка аудио')
         elif kind == 'checkrule':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             parts = arg.split(':')
             if len(parts) == 2 and parts[0] == 'pick' and parts[1] in RULE_PRESETS:
                 await show_rule_picker(ctrl, query, role, parts[1])
@@ -2319,8 +2651,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             else:
                 raise ValueError('Неизвестная настройка проверки камеры')
         elif kind == 'notify':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             parts = arg.split(':')
             if len(parts) == 2 and parts[0] == 'pick' and parts[1] in NOTIFICATION_LIMITS:
                 await show_notification_picker(ctrl, query, role, parts[1])
@@ -2330,8 +2661,9 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             else:
                 raise ValueError('Неизвестная настройка уведомлений')
         elif kind == 'edit':
-            if role != 'admin' or arg not in ('host', 'port', 'password'):
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
+            if arg not in ('host', 'port', 'password'):
+                raise ValueError('Неизвестное поле OBS')
             await state.update_data(
                 pending_obs_field=arg,
                 wizard_message_id=query.message.message_id if query.message is not None else None,
@@ -2345,8 +2677,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             await reply(query, hint + '\nОтмена: /cancel',
                         keyboard([('❌ Отмена', 'go:obs')]))
         elif kind == 'test':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             if arg == 'obs':
                 version = await asyncio.to_thread(ctrl.obs.test_connection)
                 await reply(query, f'✅ OBS подключен. Версия: {version}',
@@ -2360,8 +2691,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
         elif kind == 'pick':
             await show_picker(ctrl, query, role, arg)
         elif kind == 'choose':
-            if role != 'admin':
-                raise PermissionError('Только администратор')
+            ctrl.require_owner(str(query.from_user.id))
             field, collection_hash, choice_hash = arg.split(':', 2)
             if field not in ASSIGNMENTS:
                 raise ValueError('Неизвестное назначение')
@@ -2376,8 +2706,9 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             await ctrl.refresh_status(query.bot)
             await show_page(ctrl, query, role, 'setup')
         elif kind == 'auto':
-            if ROLES[role] < 2 or arg not in ('1', '0'):
-                raise PermissionError('Недостаточно прав')
+            ctrl.require_owner(str(query.from_user.id))
+            if arg not in ('1', '0'):
+                raise ValueError('Неизвестное действие с автоматикой')
             if arg == '1':
                 await ctrl.enable_auto()
             else:
@@ -2386,8 +2717,9 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             await ctrl.refresh_status(query.bot)
             await show_page(ctrl, query, role, 'auto')
         elif kind == 'rule':
-            if role != 'admin' or arg not in ('black', 'uniform', 'freeze', 'audio_override'):
-                raise PermissionError('Недостаточно прав')
+            ctrl.require_owner(str(query.from_user.id))
+            if arg not in ('black', 'uniform', 'freeze', 'audio_override'):
+                raise ValueError('Неизвестное правило')
             if arg == 'audio_override' and not ctrl.monitor.get('audio_source_name'):
                 raise ValueError('Сначала выберите источник звука в разделе правил.')
             ctrl.state['rules'][arg] = not ctrl.state['rules'][arg]
@@ -2395,8 +2727,11 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             ctrl.save()
             await show_page(ctrl, query, role, 'rules')
         elif kind in ('scene', 'profile', 'collection'):
-            if ROLES[role] < (3 if kind != 'scene' else 2):
+            if ROLES[role] < 2:
                 raise PermissionError('Недостаточно прав')
+            uid = str(query.from_user.id)
+            if kind == 'scene':
+                await ctrl.require_current_scope(uid)
             if kind == 'scene':
                 options = await asyncio.to_thread(ctrl.obs.scenes)
             elif kind == 'profile':
@@ -2407,9 +2742,9 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             if chosen is None:
                 raise ValueError('Список изменился. Обновите меню.')
             if kind == 'scene':
-                await ctrl.manual_scene(chosen)
+                await ctrl.manual_scene(chosen, uid)
             else:
-                await ctrl.manual_profile_or_collection(kind, chosen)
+                await ctrl.manual_profile_or_collection(kind, chosen, uid)
             await ctrl.refresh_status(query.bot)
             await reply(query, f'Выбрано: {chosen}\nАвтоматика отключена.',
                         keyboard([('◀️ Меню', 'go:main')]))
@@ -2420,7 +2755,8 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
             scene = await asyncio.to_thread(ctrl.obs.current_scene)
             if name_id(scene) != scene_hash:
                 raise ValueError('Сцена изменилась. Откройте /sources снова.')
-            name, visible = await ctrl.toggle_source(scene, int(item_str))
+            name, visible = await ctrl.toggle_source(scene, int(item_str),
+                                                     str(query.from_user.id))
             await reply(query, f'{name}: {"видимый" if visible else "скрытый"}',
                         keyboard([('🧩 Источники', 'go:sources'), ('◀️ Меню', 'go:main')]))
         else:
@@ -2433,7 +2769,7 @@ async def callback(query: CallbackQuery, controller: Controller, state: FSMConte
 
 async def empty_password(message: Message, controller: Controller, state: FSMContext) -> None:
     ctrl = controller
-    if ctrl.role(message) != 'admin' or (await state.get_data()).get('pending_obs_field') != 'password':
+    if not ctrl.is_owner(str(message.from_user.id)) or (await state.get_data()).get('pending_obs_field') != 'password':
         await reply(message, 'Откройте /obs и выберите изменение пароля (только администратор).')
         return
     await ctrl.set_connection('password', '')
@@ -2447,6 +2783,22 @@ async def empty_password(message: Message, controller: Controller, state: FSMCon
 
 async def on_startup(bot: Bot, controller: Controller) -> None:
 
+    for previous_uid in list(controller.notifications.data['status_message_ids']):
+        if previous_uid != controller.bootstrap_admin:
+            await controller.notifications.remove_admin(bot, previous_uid)
+    dirty_requests = False
+    for request in controller.access_requests.values():
+        for previous_uid, message_id in list(request.get('notices', {}).items()):
+            if previous_uid == controller.bootstrap_admin:
+                continue
+            try:
+                await bot.delete_message(chat_id=int(previous_uid), message_id=int(message_id))
+            except TelegramAPIError:
+                pass
+            request['notices'].pop(previous_uid, None)
+            dirty_requests = True
+    if dirty_requests:
+        controller.save_settings()
     try:
         await controller.stream_overview()
     except Exception as exc:
